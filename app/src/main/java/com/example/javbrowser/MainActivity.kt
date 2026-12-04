@@ -77,6 +77,23 @@ class MainActivity : LocalizedActivity() {
     // 让用户看到页面、手动点 ▶，别一直卡在黑屏转圈。
     private val videoLoadingHandler = android.os.Handler(android.os.Looper.getMainLooper())
     private val videoLoadingTimeoutRunnable = Runnable { hideVideoLoadingOverlay() }
+    // 1.2.54：MissAV 后台隐藏取地址用的 WebView（1x1、不可见）。
+    // 详情页不再在可见 WebView 里加载，改由它在后台加载、取 surrit 地址，
+    // 用户看不到网页播放器先播、再弹内置播放器。Cookie 与主 WebView 共享
+    // （CookieManager 是全局单例），ECH 走同一拦截。
+    private var missavExtractorWebView: WebView? = null
+    private var missavExtractorPageUrl: String? = null
+    private var missavExtractorActive = false
+    private val missavExtractorHandler = android.os.Handler(android.os.Looper.getMainLooper())
+    private val missavExtractorTimeoutRunnable = Runnable {
+        // 20 秒还没拿到地址：回落到可见 WebView 打开详情页，让用户手动点播。
+        if (missavExtractorActive) {
+            val url = missavExtractorPageUrl
+            stopMissavExtractor()
+            hideVideoLoadingOverlay()
+            if (url != null) webView.loadUrl(url)
+        }
+    }
     private lateinit var btnHome: Button
     private lateinit var btnAddFavorite: Button
     private lateinit var btnViewFavorites: Button
@@ -1410,6 +1427,12 @@ class MainActivity : LocalizedActivity() {
 
     /** 主 WebView 导航：收起原生首页，显示 WebView 再加载。 */
     private fun loadWebViewUrl(url: String) {
+        // 1.2.54：MissAV 详情页改后台隐藏取地址，不在可见 WebView 里加载，
+        // 避免网页播放器先播、再弹内置播放器。
+        if (isMissavDetailPage(url)) {
+            startMissavBackgroundExtract(url)
+            return
+        }
         // 进站：收起原生首页，显示 WebView 再加载。
         showWebView()
         webView.loadUrl(url)
@@ -2000,6 +2023,13 @@ class MainActivity : LocalizedActivity() {
             override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
                 val url = request?.url?.toString() ?: return false
                 val lowerUrl = url.lowercase()
+
+                // 1.2.54：MissAV 详情页改后台隐藏取地址，不在可见 WebView 里加载，
+                // 避免网页播放器先播、再弹内置播放器。
+                if (isMissavDetailPage(url)) {
+                    startMissavBackgroundExtract(url)
+                    return true
+                }
 
                 if (SupjavNavigation.blocks(currentPageUrl, url, request.isForMainFrame)) {
                     android.util.Log.d("AdBlock", "SUPJAV main-frame advertisement blocked")
@@ -5922,19 +5952,98 @@ class MainActivity : LocalizedActivity() {
         }
     }
 
+    // 1.2.54：MissAV 后台隐藏取地址。详情页在 1x1 不可见 WebView 里加载，
+    // 网页播放器永远不出现在用户眼前；surrit 地址一到就直接进内置播放器。
+    // 取地址两路：shouldInterceptRequest 嗅到 surrit m3u8（播放器拉流时），
+    // 或 onPageFinished 后从 HTML 的 packer/缩图 UUID 直接拼出 surrit 地址
+    // （隐藏 WebView 里播放器不自动拉流时兜底）。
+    private fun ensureMissavExtractorWebView(): WebView {
+        missavExtractorWebView?.let { return it }
+        val wv = WebView(this)
+        wv.layoutParams = android.view.ViewGroup.LayoutParams(1, 1)
+        wv.visibility = View.INVISIBLE
+        wv.settings.apply {
+            javaScriptEnabled = true
+            domStorageEnabled = true
+            mediaPlaybackRequiresUserGesture = false
+            userAgentString = "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36"
+        }
+        wv.webViewClient = object : WebViewClient() {
+            override fun shouldInterceptRequest(view: WebView?, request: WebResourceRequest?): WebResourceResponse? {
+                val reqUrl = request?.url.toString()
+                val pageUrl = missavExtractorPageUrl
+                if (pageUrl != null && isMissavSurritM3u8(pageUrl, reqUrl)) {
+                    val normalized = normalizeMissavM3u8Url(reqUrl)
+                    view?.post {
+                        if (missavExtractorActive && missavExtractorPageUrl == pageUrl) {
+                            val ref = currentVideoReferer ?: originForUrl(pageUrl) ?: domainConfig.getMissAvBaseUrl()
+                            autoPlayMissavMainVideo(normalized, ref, pageUrl)
+                        }
+                    }
+                }
+                return request?.let { EchWebViewHelper.intercept(it) }
+                    ?: super.shouldInterceptRequest(view, request)
+            }
+
+            override fun onPageFinished(view: WebView?, url: String?) {
+                super.onPageFinished(view, url)
+                val pageUrl = missavExtractorPageUrl ?: return
+                if (!missavExtractorActive) return
+                view?.evaluateJavascript("document.documentElement.outerHTML") { raw ->
+                    val html = runCatching {
+                        org.json.JSONTokener(raw).nextValue() as? String
+                    }.getOrNull().orEmpty()
+                    if (html.isBlank()) return@evaluateJavascript
+                    val found = VideoExtractor.extractMissAV(html) ?: return@evaluateJavascript
+                    runOnUiThread {
+                        if (!missavExtractorActive || missavExtractorPageUrl != pageUrl) return@runOnUiThread
+                        val normalized = normalizeMissavM3u8Url(found)
+                        val ref = currentVideoReferer ?: originForUrl(pageUrl) ?: domainConfig.getMissAvBaseUrl()
+                        autoPlayMissavMainVideo(normalized, ref, pageUrl)
+                    }
+                }
+            }
+        }
+        (findViewById<android.view.ViewGroup>(android.R.id.content)).addView(wv)
+        missavExtractorWebView = wv
+        return wv
+    }
+
+    private fun startMissavBackgroundExtract(detailUrl: String) {
+        missavAutoPlayLaunchedForPage = null
+        missavExtractorActive = true
+        missavExtractorPageUrl = detailUrl
+        showWebView()
+        showVideoLoadingOverlay()
+        missavExtractorHandler.removeCallbacks(missavExtractorTimeoutRunnable)
+        missavExtractorHandler.postDelayed(missavExtractorTimeoutRunnable, 20_000)
+        ensureMissavExtractorWebView().loadUrl(detailUrl)
+    }
+
+    private fun stopMissavExtractor() {
+        missavExtractorActive = false
+        missavExtractorPageUrl = null
+        missavExtractorHandler.removeCallbacks(missavExtractorTimeoutRunnable)
+        missavExtractorWebView?.stopLoading()
+    }
+
     // 1.2.52：MissAV 正片（surrit）一拿到就直接进内置播放器、关掉
     // 浏览器页，不再只亮一个 ▶、挂着一个播不出的内置网页等用户手动点。
     // 只对 surrit 主片触发；growcdnssedge 广告/预览不触发。
     // 内置播放器走 FullscreenInternalPlayerActivity（1.2.51 已改走代理），
     // 关掉浏览器页后，退出播放器回桌面、不回播不出的网页。
-    private fun autoPlayMissavMainVideo(normalizedUrl: String, referer: String?) {
-        val page = currentPageUrl
+    private fun autoPlayMissavMainVideo(normalizedUrl: String, referer: String?, pageUrl: String? = null) {
+        val page = pageUrl ?: currentPageUrl
         if (missavAutoPlayLaunchedForPage == page) return
         missavAutoPlayLaunchedForPage = page
         val ref = referer ?: currentVideoReferer ?: originForUrl(page) ?: domainConfig.getMissAvBaseUrl()
         currentVideoUrl = normalizedUrl
         currentVideoReferer = ref
+        // 后台提取时，把当前页指到详情页，播放器拿到的页面地址/标题才对；
+        // 随后 finish()，不影响可见 WebView 的状态。
+        if (pageUrl != null) currentPageUrl = pageUrl
         android.util.Log.i("MISSAV_AUTOPLAY", "auto-play surrit, page=$page url=$normalizedUrl")
+        stopMissavExtractor()
         hideVideoLoadingOverlay()
         launchFullscreenInternalPlayer(normalizedUrl, ref)
         finish()
