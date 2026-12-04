@@ -8,6 +8,7 @@ import java.net.URI
 import java.net.URL
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.zip.GZIPInputStream
 import java.util.zip.InflaterInputStream
@@ -36,6 +37,12 @@ class VideoProxyServer(private val authorizeUrl: (String) -> String = { it }) : 
         private val USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
         // 1.2.50：surrit 按 HAR 用 Mobile Chrome/137 的 UA。
         private val HAR_USER_AGENT = "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/137.0.0.0 Mobile Safari/537.36"
+        // HLS 并行预取（1.2.55）：3 线程，播到第 i 个分片时并行下 i+1..i+3。
+        private const val PREFETCH_THREADS = 3
+        private const val PREFETCH_AHEAD = 3
+        private const val MAX_CACHE_ENTRIES = 32
+        private const val MAX_CACHE_BYTES = 96L * 1024 * 1024
+        private const val MAX_SINGLE_CACHED_BYTES = 32L * 1024 * 1024
     }
 
     private data class ProxyTarget(
@@ -46,6 +53,32 @@ class VideoProxyServer(private val authorizeUrl: (String) -> String = { it }) : 
 
     private val proxyTargets = ConcurrentHashMap<String, ProxyTarget>()
     private val upstreamCookies = ConcurrentHashMap<String, ConcurrentHashMap<String, String>>()
+
+    // ── HLS 多线程并行预取（1.2.55）──
+    // hls.js 顺序下一个分片一个下，慢网络上缓冲慢。这里在代理层并行预取：
+    // 播到第 i 个分片时，用 3 个线程并行下 i+1..i+3 进本地缓存，播放器随后
+    // 请求这些分片时直接读缓存。分片 URL 从 m3u8 清单里取，预取走同一条
+    // fetchUpstream（surrit 照样带 Referer/Origin/sec-ch-ua 全套 HAR 头），
+    // #EXT-X-KEY / #EXT-X-MAP 也在清单改写时立刻后台取一份进缓存。
+    // 只对 HLS 分片/密钥生效：播放清单本身、ROU（PNG 包裝要解包）、Range
+    // 请求（MP4/进度）不进缓存；预取失败不影响播放，hls.js 正常请求时会再取一次。
+    private data class CachedBody(val bytes: ByteArray, val contentType: String)
+
+    /** 某条分片所属变体清单的有序分片表（real URL）+ 本条的下标。 */
+    private data class PrefetchContext(
+        val segments: List<String>,
+        val index: Int,
+        val referer: String,
+        val cookies: String,
+    )
+
+    private val prefetchExecutor = Executors.newFixedThreadPool(PREFETCH_THREADS)
+    private val prefetchInFlight = ConcurrentHashMap<String, Boolean>()
+    private val prefetchContexts = ConcurrentHashMap<String, PrefetchContext>()
+
+    /** LRU 分片缓存（accessOrder），配 cacheBytes 做总量上限；读写都经 synchronized。 */
+    private val segmentCache = object : LinkedHashMap<String, CachedBody>(64, 0.75f, true) {}
+    private var cacheBytes = 0L
 
     /**
      * One upstream fetch, transport-agnostic: the plain HttpURLConnection
@@ -95,10 +128,15 @@ class VideoProxyServer(private val authorizeUrl: (String) -> String = { it }) : 
      * @param cookies  從 WebView 讀到的 Cookie 字串（可空）
      */
     fun buildProxyUrl(realUrl: String, referer: String, cookies: String?): String {
+        return buildProxyUrlWithId(realUrl, referer, cookies).first
+    }
+
+    /** 与 buildProxyUrl 相同，另返回生成的 id（HLS 预取用 id 关联分片上下文）。 */
+    fun buildProxyUrlWithId(realUrl: String, referer: String, cookies: String?): Pair<String, String> {
         val id = UUID.randomUUID().toString()
         proxyTargets[id] = ProxyTarget(realUrl, referer, cookies ?: "")
         val proxyPath = if (isM3u8Url(realUrl)) "/proxy.m3u8" else "/proxy"
-        return "http://127.0.0.1:$listeningPort$proxyPath?id=$id"
+        return "http://127.0.0.1:$listeningPort$proxyPath?id=$id" to id
     }
 
     fun healthUrl(): String {
@@ -120,10 +158,16 @@ class VideoProxyServer(private val authorizeUrl: (String) -> String = { it }) : 
             }
 
             val params = session.parameters
-            val target = params["id"]?.firstOrNull()
+            val proxyId = params["id"]?.firstOrNull()
+            val target = proxyId
                 ?.let { proxyTargets[it] }
                 ?: legacyTargetFromQuery(params)
                 ?: return withCors(newFixedLengthResponse(Response.Status.BAD_REQUEST, MIME_PLAINTEXT, "Missing proxy target"))
+
+            // HLS 预取：播到第 i 个分片时，并行下 i+1..i+3。ROU 不预取（要解包）。
+            if (proxyId != null && !RouVideoDomains.isUrl(target.referer)) {
+                prefetchContexts[proxyId]?.let { prefetchSegments(it) }
+            }
 
             val rangeHeader = session.headers["range"]
 
@@ -321,6 +365,22 @@ class VideoProxyServer(private val authorizeUrl: (String) -> String = { it }) : 
     ): Response {
         val realUrl = authorizeUrl(requestedUrl)
         val isRouStream = RouVideoDomains.isUrl(referer)
+        // HLS 预取缓存：分片/密钥已在后台并行下好，直接回字节，不再向上游发请求。
+        // 只对完整 GET 的非清单、非 ROU 响应生效（Range 与播放清单不进缓存）。
+        if (!isRouStream && rangeHeader == null && !isM3u8Url(realUrl)) {
+            getCache(realUrl)?.let { cached ->
+                android.util.Log.d(
+                    "VideoProxy",
+                    "prefetch cache hit url=${redactUrlForLog(realUrl)} bytes=${cached.bytes.size}"
+                )
+                return newFixedLengthResponse(
+                    Response.Status.OK,
+                    cached.contentType.ifEmpty { "application/octet-stream" },
+                    ByteArrayInputStream(cached.bytes),
+                    cached.bytes.size.toLong(),
+                )
+            }
+        }
         val outboundCookies = mergeCookiesForUrl(realUrl, referer, cookies)
         val upstream = fetchUpstream(realUrl, referer, outboundCookies, rangeHeader, isRouStream)
         try {
@@ -522,12 +582,27 @@ class VideoProxyServer(private val authorizeUrl: (String) -> String = { it }) : 
      * - 所有非 # 開頭的行（片段 URL / 子播放清單 URL）→ 換成 proxy URL
      * - EXT-X-KEY 和 EXT-X-MAP 裡的 URI="" 也一併替換（加密金鑰 / init segment）
      * - Stripchat Low-Latency HLS 的 EXT-X-PART / PRELOAD-HINT 等 URI 也必須走 proxy
+     *
+     * 另做 HLS 并行预取（1.2.55）：先收集本变体清单的有序分片表；分片行改写时
+     * 把（分片表，下标）记到 proxy id 上，播到该分片就并行下后面 3 个；
+     * #EXT-X-KEY / #EXT-X-MAP 的 URI 改写完立刻后台取一份进缓存；
+     * 清单改写完再并行下前 3 个分片。子播放清单只改写、不进分片表；
+     * ROU 不预取（PNG 包裝要解包，缓存的原始字节不能直接播）。
      */
     private fun rewriteM3u8(content: String, baseUrl: String, referer: String, cookies: String): String {
         val lines = content.lines()
         val result = StringBuilder()
         val isStripchatPlaylist = baseUrl.contains("doppiocdn", ignoreCase = true) ||
             referer.contains("stripchat", ignoreCase = true)
+        val skipPrefetch = RouVideoDomains.isUrl(referer)
+
+        // 本变体清单的有序分片表（非 # 行、非子播放清单），供后台并行预取。
+        val segmentUrls = if (skipPrefetch) emptyList() else lines
+            .map { it.trim() }
+            .filter { it.isNotEmpty() && !it.startsWith("#") }
+            .map { resolveUrl(baseUrl, it) }
+            .filter { !isM3u8Url(it) }
+        var segmentIndex = -1
 
         for (line in lines) {
             val trimmed = line.trim()
@@ -541,6 +616,13 @@ class VideoProxyServer(private val authorizeUrl: (String) -> String = { it }) : 
                         trimmed.startsWith("#EXT-X-") &&
                         trimmed.contains("URI=\"")) -> {
                     result.appendLine(rewriteTagUri(trimmed, baseUrl, referer, cookies))
+                    // 密钥 / init segment 很小，改写完立刻在后台取一份进缓存，
+                    // 首个分片解密不用等它现取。
+                    if (!skipPrefetch) {
+                        Regex("""URI="([^"]+)"""").find(trimmed)?.groupValues?.get(1)?.let { rawUri ->
+                            prefetchSingle(resolveUrl(baseUrl, rawUri), referer, cookies)
+                        }
+                    }
                 }
 
                 // 一般 # 開頭的 tag，直接保留
@@ -549,9 +631,26 @@ class VideoProxyServer(private val authorizeUrl: (String) -> String = { it }) : 
                 // URL 行（相對或絕對），換成 proxy URL
                 else -> {
                     val absoluteUrl = resolveUrl(baseUrl, trimmed)
-                    result.appendLine(buildProxyUrl(absoluteUrl, referer, cookies))
+                    if (isM3u8Url(absoluteUrl)) {
+                        // 子播放清单：只改写，不进分片表（它是清单，不是分片）。
+                        result.appendLine(buildProxyUrl(absoluteUrl, referer, cookies))
+                    } else {
+                        segmentIndex++
+                        val (proxyUrl, proxyId) = buildProxyUrlWithId(absoluteUrl, referer, cookies)
+                        if (!skipPrefetch) {
+                            if (prefetchContexts.size > 4096) prefetchContexts.clear()
+                            prefetchContexts[proxyId] =
+                                PrefetchContext(segmentUrls, segmentIndex, referer, cookies)
+                        }
+                        result.appendLine(proxyUrl)
+                    }
                 }
             }
+        }
+
+        // 清单改写完，并行下前 3 个分片，首播不用等第一个分片现取。
+        if (!skipPrefetch && segmentUrls.isNotEmpty()) {
+            prefetchSegments(PrefetchContext(segmentUrls, -1, referer, cookies))
         }
 
         return result.toString()
@@ -643,5 +742,98 @@ class VideoProxyServer(private val authorizeUrl: (String) -> String = { it }) : 
         } catch (e: Exception) {
             url.take(160)
         }
+    }
+
+    // ── HLS 并行预取：缓存与后台下载 ──
+
+    private fun getCache(url: String): CachedBody? = synchronized(segmentCache) {
+        segmentCache[url]
+    }
+
+    private fun putCache(url: String, body: CachedBody) {
+        if (body.bytes.isEmpty() || body.bytes.size > MAX_SINGLE_CACHED_BYTES) return
+        synchronized(segmentCache) {
+            val old = segmentCache.put(url, body)
+            if (old != null) cacheBytes -= old.bytes.size
+            cacheBytes += body.bytes.size
+            // LRU：超条数或超总量时从最久未用的开始逐出。
+            while ((segmentCache.size > MAX_CACHE_ENTRIES || cacheBytes > MAX_CACHE_BYTES) &&
+                segmentCache.isNotEmpty()
+            ) {
+                val eldest = segmentCache.entries.iterator().next()
+                cacheBytes -= eldest.value.bytes.size
+                segmentCache.remove(eldest.key)
+            }
+        }
+    }
+
+    /** 播到第 index 个分片时，并行下后面 PREFETCH_AHEAD 个（3 线程）。 */
+    private fun prefetchSegments(context: PrefetchContext) {
+        val start = (context.index + 1).coerceAtLeast(0)
+        val end = minOf(start + PREFETCH_AHEAD, context.segments.size)
+        for (i in start until end) {
+            prefetchSingle(context.segments[i], context.referer, context.cookies)
+        }
+    }
+
+    /** 单个 URL 后台取一份进缓存（去重：在途的不重复下，已缓存的不再下）。 */
+    private fun prefetchSingle(realUrl: String, referer: String, cookies: String) {
+        val authorized = authorizeUrl(realUrl)
+        if (getCache(authorized) != null) return
+        if (prefetchInFlight.putIfAbsent(authorized, true) != null) return
+        try {
+            prefetchExecutor.execute {
+                try {
+                    prefetchOne(authorized, referer, cookies)
+                } finally {
+                    prefetchInFlight.remove(authorized)
+                }
+            }
+        } catch (_: Exception) {
+            // 线程池已关（播放器已销毁）：丢弃本次预取，不影响播放。
+            prefetchInFlight.remove(authorized)
+        }
+    }
+
+    /**
+     * 一次预取：走同一条 fetchUpstream（surrit 照样带 Referer/Origin/
+     * sec-ch-ua 全套 HAR 头），整包读进缓存。失败只记日志，hls.js
+     * 正常请求时（走 proxyRequest）会再取一次。
+     */
+    private fun prefetchOne(authorizedUrl: String, referer: String, cookies: String) {
+        try {
+            val outboundCookies = mergeCookiesForUrl(authorizedUrl, referer, cookies)
+            val upstream = fetchUpstream(authorizedUrl, referer, outboundCookies, null, false)
+            try {
+                if (upstream.code in 200..299) {
+                    val bytes = upstream.body?.readBytes()
+                    if (bytes != null && bytes.isNotEmpty()) {
+                        putCache(authorizedUrl, CachedBody(bytes, upstream.contentType))
+                    }
+                    rememberSetCookies(authorizedUrl, upstream.setCookies)
+                }
+            } finally {
+                upstream.close()
+            }
+        } catch (e: Exception) {
+            android.util.Log.d(
+                "VideoProxy",
+                "prefetch failed url=${redactUrlForLog(authorizedUrl)} (${e.message})"
+            )
+        }
+    }
+
+    override fun stop() {
+        try {
+            prefetchExecutor.shutdownNow()
+        } catch (_: Exception) {
+        }
+        synchronized(segmentCache) {
+            segmentCache.clear()
+            cacheBytes = 0
+        }
+        prefetchContexts.clear()
+        prefetchInFlight.clear()
+        super.stop()
     }
 }
