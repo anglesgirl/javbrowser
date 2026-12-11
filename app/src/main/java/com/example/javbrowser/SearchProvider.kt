@@ -74,7 +74,14 @@ open class SiteHtmlSearchProvider(override val site: SearchSite,
                         renderedResult.items.size > parsed.items.size
                     val renderedEmptyOk = renderedResult.status == SearchStatus.EMPTY &&
                         parsed.status != SearchStatus.SUCCESS
-                    parsed = if (renderedBetter || renderedEmptyOk) {
+                    // If the initial HTML was unparseable and yielded no items, a rendered
+                    // challenge/transport/timeout is more specific than that generic parse error.
+                    // Do not let it replace a confirmed empty page or any real HTTP results.
+                    val renderedFailureIsMoreSpecific = parsed.status == SearchStatus.PARSE_ERROR &&
+                        parsed.items.isEmpty() && renderedResult.status in setOf(
+                            SearchStatus.NEEDS_USER_ACTION, SearchStatus.NETWORK_ERROR,
+                            SearchStatus.TIMEOUT, SearchStatus.UNSUPPORTED, SearchStatus.CANCELLED)
+                    parsed = if (renderedBetter || renderedEmptyOk || renderedFailureIsMoreSpecific) {
                         renderedResult.copy(
                             diagnostic = "phase=WebView " + renderedResult.diagnostic + " httpCode=" + parsed.errorCode)
                     } else {
