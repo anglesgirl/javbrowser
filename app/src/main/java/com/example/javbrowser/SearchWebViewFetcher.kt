@@ -32,6 +32,7 @@ class SearchWebViewFetcher(context: Context) {
         var mitigated: String? = null
         var fromCloudflare = false
         var retryUntil = 0L
+        var mainTransportError: String? = null
         val readiness = SearchDomReadiness()
         fun finish(status: Int, body: String = lastHtml, code: String? = null, retryAfter: Long = 0L) {
             if (!finished.compareAndSet(false, true)) return
@@ -68,9 +69,30 @@ class SearchWebViewFetcher(context: Context) {
                             mitigated = null
                             fromCloudflare = false
                             retryUntil = 0L
+                            mainTransportError = null
                             lastHtml = ""
                             pageLoaded = false
                             readiness.reset()
+                        }
+                        override fun shouldInterceptRequest(view: WebView?, request: WebResourceRequest?): WebResourceResponse? {
+                            if (request == null) return null
+                            val host = request.url.host.orEmpty()
+                            val echMainFrame = request.isForMainFrame &&
+                                request.url.scheme.equals("https", true) && EchWebViewHelper.routeIsEch(host)
+                            val routedResponse = EchWebViewHelper.intercept(request, allowPostPassthrough = false)
+                            val intercepted = if (echMainFrame && routedResponse == null) {
+                                EchWebViewHelper.missedEchInterceptResponse()
+                            } else routedResponse
+                            if (echMainFrame) {
+                                val errorCode = intercepted?.responseHeaders?.entries
+                                    ?.firstOrNull { it.key.equals("X-JavBrowser-Transport-Error", true) }?.value
+                                    ?: if (intercepted == null) "ECH_INTERCEPT_MISSED" else null
+                                NetworkLogStore.add(NetworkLogEntry(
+                                    System.currentTimeMillis(), host, "ECH", true, null, errorCode,
+                                    EchDoh.sourceFor(host), "search-render main frame http=${intercepted?.statusCode ?: "unhandled"}",
+                                ))
+                            }
+                            return intercepted
                         }
                         override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
                             val uri = request.url
@@ -103,6 +125,11 @@ class SearchWebViewFetcher(context: Context) {
                             mitigated = header("cf-mitigated")
                             fromCloudflare = header("Server").orEmpty().contains("cloudflare", true) || header("cf-ray") != null
                             retryUntil = SearchHttpFetcher.retryAfter(header("Retry-After"), System.currentTimeMillis())
+                            mainTransportError = header("X-JavBrowser-Transport-Error")
+                            if (mainTransportError != null) {
+                                finish(mainStatus, code = mainTransportError)
+                                return
+                            }
                             // Keep the error page alive long enough to inspect its DOM; do not discard it as a format error.
                             if (mitigated.equals("challenge", true)) finish(mainStatus)
                         }

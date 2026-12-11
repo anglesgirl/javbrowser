@@ -10,8 +10,7 @@ import android.widget.Toast
 /**
  * In-app transport event log: whether the fetch worked and why it failed,
  * visible and copyable here — no adb needed. Events come from
- * [NetworkLogStore], written by SearchHttpFetcher (plain OkHttp now;
- * ECH/H3 基建已隨 GeckoView 遷移刪除，瀏覽器載入走 WebView（无 ECH）);
+ * [NetworkLogStore], written by unified-search ECH/Cronet/OkHttp fetches;
  * the buffer is memory-only and holds no query, URL path,
  * or cookie (host only).
  */
@@ -48,9 +47,9 @@ class NetworkLogActivity : LocalizedActivity() {
         val summary = NetworkLogStore.summary()
         summaryText.text = tr(
             "傳輸事件（最近 ${summary.total} 筆）\n" +
-                "OkHttp 成功 ${summary.okHttpSuccess} 次 · 失敗 ${summary.failures} 次",
+                "ECH 成功 ${summary.echSuccess} 次 · Cronet 成功 ${summary.cronetSuccess} 次 · 明文 OkHttp 成功 ${summary.okHttpSuccess} 次 · 失敗 ${summary.failures} 次",
             "Transport events (latest ${summary.total})\n" +
-                "OkHttp success ${summary.okHttpSuccess} · Failures ${summary.failures}",
+                "ECH ${summary.echSuccess} · Cronet/H3 ${summary.cronetSuccess} · Plain OkHttp ${summary.okHttpSuccess} · Failed ${summary.failures}",
         )
         val entries = NetworkLogStore.snapshot()
         entriesText.text = if (entries.isEmpty()) {

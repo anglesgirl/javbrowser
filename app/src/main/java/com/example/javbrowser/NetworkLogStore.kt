@@ -7,10 +7,10 @@ import java.util.Locale
 /**
  * In-app transport event log: what the user needs to see whether a fetch
  * actually worked, without adb. Search fetch paths (SearchHttpFetcher,
- * plain OkHttp) append one entry per transport attempt. Browser loads
+ * ECH-backed rendered fallback, Cronet and plain OkHttp) append one entry per transport attempt. Browser loads
  * (WebView page loads) are not logged here.
  *
- * - route "OkHttp" + no error = plain-OkHttp fetch succeeded.
+ * - route "ECH" / "Cronet" / "OkHttp" + no error = that transport succeeded.
  * - any entry with an error = that attempt failed; the error text is the
  *   real transport reason, not the generic UI wording.
  *
@@ -56,10 +56,18 @@ object NetworkLogStore {
         synchronized(lock) { entries.clear() }
     }
 
-    data class Summary(val okHttpSuccess: Int, val failures: Int, val total: Int)
+    data class Summary(
+        val echSuccess: Int,
+        val cronetSuccess: Int,
+        val okHttpSuccess: Int,
+        val failures: Int,
+        val total: Int,
+    )
 
     fun summary(): Summary = synchronized(lock) {
         Summary(
+            echSuccess = entries.count { it.route == "ECH" && it.error == null },
+            cronetSuccess = entries.count { it.route == "Cronet" && it.error == null },
             okHttpSuccess = entries.count { it.route == "OkHttp" && it.error == null },
             failures = entries.count { it.error != null },
             total = entries.size,
@@ -80,7 +88,7 @@ object NetworkLogStore {
     fun formatAll(): String {
         val s = summary()
         val header = "傳輸事件（最近 ${s.total} 筆）\n" +
-            "OkHttp 成功 ${s.okHttpSuccess} 次 · 失敗 ${s.failures} 次\n"
+            "ECH 成功 ${s.echSuccess} 次 · Cronet 成功 ${s.cronetSuccess} 次 · 明文 OkHttp 成功 ${s.okHttpSuccess} 次 · 失敗 ${s.failures} 次\n"
         val list = snapshot()
         return if (list.isEmpty()) header + "尚無傳輸事件"
         else header + list.joinToString("\n") { formatEntry(it) }

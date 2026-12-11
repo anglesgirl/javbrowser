@@ -57,10 +57,16 @@ jobs:
           EOF
 
       # The full legacy test suite currently has an unrelated failing local-video test.
-      # LandingUrlMapperTest 已随 WebView 回切删除（LandingUrlMapper 是 Gecko 专属），
-      # 改跑 JavhdMediaRoutingTest（媒体分流，7mmtv 嗅探分类相关）。
-      - name: Test media routing and build debug APK
-        run: gradle testDebugUnitTest --tests com.example.javbrowser.JavhdMediaRoutingTest assembleDebug --no-daemon
+      # Run the focused media, search transport, parser, and fallback regressions.
+      - name: Test search and media routing, then build debug APK
+        run: >-
+          gradle testDebugUnitTest
+          --tests com.example.javbrowser.JavhdMediaRoutingTest
+          --tests com.example.javbrowser.SearchFailureTest
+          --tests com.example.javbrowser.NetworkLogStoreTest
+          --tests com.example.javbrowser.SearchProviderFallbackTest
+          --tests com.example.javbrowser.SearchHtmlParserTest
+          assembleDebug --no-daemon
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4

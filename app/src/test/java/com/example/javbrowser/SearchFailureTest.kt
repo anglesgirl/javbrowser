@@ -3,6 +3,7 @@ import org.junit.Assert.*
 import org.junit.Test
 import java.net.UnknownHostException
 import java.net.ConnectException
+import java.net.SocketException
 import java.net.SocketTimeoutException
 import javax.net.ssl.SSLHandshakeException
 
@@ -13,6 +14,12 @@ class SearchFailureTest {
         assertEquals("CONNECT_FAILURE", SearchFailure.code(ConnectException("private query")))
         assertEquals("HTTP_TIMEOUT", SearchFailure.code(SocketTimeoutException("private query")))
         assertEquals("UNEXPECTED_REDIRECT_HOST", SearchFailure.code(SearchTransportException("UNEXPECTED_REDIRECT_HOST")))
+    }
+    @Test fun classifiesConnectionResetAndExplainsFailClosedEchMethods() {
+        assertEquals("CONNECTION_RESET", SearchFailure.code(SocketException("Connection reset")))
+        assertTrue(SearchFailure.zh("ECH_INTERCEPT_MISSED").contains("阻止明文回退"))
+        assertTrue(SearchFailure.zh("ECH_POST_UNSUPPORTED").contains("未改用明文"))
+        assertTrue(SearchFailure.en("ECH_METHOD_UNSUPPORTED").contains("no plaintext fallback"))
     }
     @Test fun parsesRetryAfterSecondsAndDate() {
         assertEquals(61_000L, SearchHttpFetcher.retryAfter("60", 1000L))

@@ -2,6 +2,7 @@ package com.example.javbrowser
 
 import org.junit.Assert.*
 import org.junit.Test
+import java.net.SocketException
 
 /** No real site data or network: verify the complete HTTP-to-rendered-page decision path. */
 class SearchProviderFallbackTest {
@@ -40,6 +41,17 @@ class SearchProviderFallbackTest {
         val result = provider.search(request)
         assertEquals(SearchStatus.NEEDS_USER_ACTION, result.status)
         assertEquals("CF_CHALLENGE", result.errorCode)
+    }
+    @Test fun transportResetDoesNotStartAPlainBrowserFallback() {
+        var rendered = 0
+        val provider = SiteHtmlSearchProvider(site, PigavSearchProvider.RULES,
+            { _, _ -> throw SocketException("Connection reset") },
+            { _, _ -> rendered++; response(card).copy(rendered = true) })
+
+        val result = provider.search(request)
+        assertEquals(SearchStatus.NETWORK_ERROR, result.status)
+        assertEquals("CONNECTION_RESET", result.errorCode)
+        assertEquals(0, rendered)
     }
     @Test fun challengeEncounteredDuringRenderingKeepsItsTrueStatus() {
         val provider = SiteHtmlSearchProvider(site, PigavSearchProvider.RULES,

@@ -78,11 +78,13 @@ object EchWebViewHelper {
         }
     }
 
-    /** 该 host 是否走 ECH（EchDoh 有 ech 配置）。无日志副作用，可每个子资源调。 */
-    fun routeIsEch(host: String): Boolean {
-        if (!ConscryptEch.ensureProvider()) return false
-        return runCatching { EchDoh.resolve(host).echConfigList != null }.getOrDefault(false)
-    }
+    /** 该 host 是否有 ECH 配置。无日志副作用，可每个子资源调；provider 不可用也不能把 ECH host 放行到明文 WebView。 */
+    fun routeIsEch(host: String): Boolean =
+        runCatching { EchDoh.resolve(host).echConfigList != null }.getOrDefault(false)
+
+    /** ECH 已判定但请求没有被拦截时显式阻断，避免 WebView 静默直连。 */
+    fun missedEchInterceptResponse(): WebResourceResponse =
+        errorResponse(java.io.IOException("ECH route was detected but request was not intercepted"), "ECH_INTERCEPT_MISSED")
 
     private fun hostOf(url: String): String =
         runCatching { java.net.URI(url).host }.getOrNull() ?: "unknown"
@@ -98,13 +100,13 @@ object EchWebViewHelper {
             .replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
     }
 
-    private fun errorResponse(error: Throwable?): WebResourceResponse {
+    private fun errorResponse(error: Throwable?, code: String = "ECH_FAILED"): WebResourceResponse {
         val details = safeErrorSummary(error)
         val page = "<!DOCTYPE html><html><body><h3>连接失败</h3>" +
-            "<p>该主机要求 ECH；ECH 请求失败（$details）。请稍后重试。</p></body></html>"
+            "<p>该主机要求 ECH；请求未降级为明文（$details）。请稍后重试。</p></body></html>"
         return WebResourceResponse(
             "text/html", "utf-8", 502, "Bad Gateway",
-            mapOf("Cache-Control" to "no-store"),
+            mapOf("Cache-Control" to "no-store", "X-JavBrowser-Transport-Error" to code),
             ByteArrayInputStream(page.toByteArray()),
         )
     }
@@ -115,21 +117,26 @@ object EchWebViewHelper {
      * 走进程内 ECH 引擎，失败 fail-closed；非 ECH host 返回 null 交回
      * WebView 原生栈。
      */
-    fun intercept(request: WebResourceRequest): WebResourceResponse? {
+    fun intercept(request: WebResourceRequest, allowPostPassthrough: Boolean = true): WebResourceResponse? {
         val url = request.url?.toString() ?: return null
         val host = request.url.host ?: return null
         val method = request.method ?: "GET"
 
-        // POST 交给 JS 桥：shouldInterceptRequest 拿不到 POST body
-        if (method == "POST") return null
         // 只处理 HTTPS（HTTP 无需 ECH，也不走 DoH，直接放行）
         if (!url.startsWith("https://", ignoreCase = true)) return null
+        // Main browser POSTs are handled by EchWebBridge, which preserves the body.
+        // Search fallback has no such bridge, so it must not silently send an ECH-host POST over WebView TLS.
+        if (method == "POST") {
+            if (allowPostPassthrough) return null
+            if (!routeIsEch(host)) return null
+            return errorResponse(java.io.IOException("POST body unavailable in search fallback"), "ECH_POST_UNSUPPORTED")
+        }
 
         // 非 GET 方法：ECH host 拒绝明文（fail-closed），其余放行给 WebView
         if (method != "GET") {
             if (routeIsEch(host)) {
                 Log.w(TAG, "non-GET $method blocked from direct TLS for ECH host=$host")
-                return errorResponse(null)
+                return errorResponse(java.io.IOException("unsupported method $method"), "ECH_METHOD_UNSUPPORTED")
             }
             return null
         }
